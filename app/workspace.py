@@ -24,11 +24,15 @@
 状态机
 ------
 QUEUED（等区）→ READY（已拿区，可暂停）→ RUNNING（推理中）→ DONE
-另含终态 REJECTED（退回）。已拿到区的单子在 READY 暂停期间持续独占。
+终态另有 REJECTED（提交时退回：超限或确定无法出分）与 FAILED
+（已拿区推理但出分失败：NaN/Infinity/卷积抛错）。终态单不占工作区、
+可被清理；FAILED 保留 failure_reason 且 scores 恒为 None。
+已拿到区的单子在 READY 暂停期间持续独占。
 """
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 import uuid
@@ -40,6 +44,8 @@ import numpy as np
 
 from . import model
 
+logger = logging.getLogger(__name__)
+
 _DTYPE = np.dtype(np.float64)
 _ITEM_BYTES = _DTYPE.itemsize  # 8
 
@@ -50,6 +56,9 @@ class JobState(str, Enum):
     RUNNING = "running"
     DONE = "done"
     REJECTED = "rejected"
+    # 推理已执行但确定无法出有限分数（溢出/NaN/卷积抛错）：保留原因、无分数、
+    # 不占工作区，与 DONE/REJECTED 同为可清理的终态。
+    FAILED = "failed"
 
 
 @dataclass
@@ -65,6 +74,7 @@ class Job:
     held_bytes: int = 0            # 独占字节数（含闲置区）
     allocations: int = 0           # 该单累计分配次数
     scores: Optional[list[float]] = None
+    failure_reason: Optional[str] = None  # FAILED/REJECTED 原因；成功单为 None
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -84,6 +94,7 @@ class Job:
             "idle_bytes": self.idle_bytes,
             "allocations": self.allocations,
             "scores": self.scores,
+            "failure_reason": self.failure_reason,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -204,7 +215,12 @@ class WorkspaceManager:
     # 对外动作
     # ------------------------------------------------------------------ #
     def submit(self, row: np.ndarray) -> Job:
-        """提交一张灰度行单；立即返回，状态为 READY 或 QUEUED/REJECTED。"""
+        """提交一张灰度行单；立即返回，状态为 READY 或 QUEUED/REJECTED。
+
+        提交时按原宽 float64 单算预演：确定无法出有限分数（卷积溢出为
+        NaN/Infinity 或卷积抛错）的单直接退回 REJECTED，不进队列、不占
+        工作区——即使工作区已满也不会把注定失败的单塞进去。
+        """
         arr = np.asarray(row, dtype=np.float64)
         if arr.ndim != 1 or arr.size == 0:
             raise ValueError("灰度行必须是非空一维数组")
@@ -220,28 +236,60 @@ class WorkspaceManager:
             row=arr.copy(),
         )
         with self._cond:
+            # 确定无法出分：提交即退回，不进队列、不占工作区字节
+            finite, reason = model.produces_finite_scores(arr)
+            if not finite:
+                job.state = JobState.REJECTED
+                job.failure_reason = f"提交时预演确定无法出分：{reason}"
+                job.updated_at = time.time()
+                self._jobs[job.id] = job
+                raise WorkspaceFullError(job.failure_reason)
             # 单独也放不下 → 直接退回
             if required > self.total_bytes:
                 job.state = JobState.REJECTED
-                job.updated_at = time.time()
-                self._jobs[job.id] = job
-                raise WorkspaceFullError(
+                job.failure_reason = (
                     f"需求 {required} 字节超过工作区上限 {self.total_bytes} 字节"
                 )
+                job.updated_at = time.time()
+                self._jobs[job.id] = job
+                raise WorkspaceFullError(job.failure_reason)
             self._jobs[job.id] = job
             self._dispatch_locked()
             return job
 
+    def _finish_failed_locked(self, job: Job, reason: str) -> None:
+        """出分失败收尾（调用方须持锁）：置 FAILED、不记分数、归还区段。
+
+        卷积已停止读写该单缓冲，这里立刻释放独占区段并按原提交顺序安置
+        排队单，已点继续的排队单会被唤醒接手。
+        """
+        logger.warning("单据 %s 出分失败：%s", job.id, reason)
+        job.state = JobState.FAILED
+        job.failure_reason = reason
+        job.scores = None
+        job.updated_at = time.time()
+        if job.region_start is not None:
+            self._release_locked(job)
+        self._dispatch_locked()
+        self._cond.notify_all()
+
     def resume(self, job_id: str) -> Job:
-        """继续单子：QUEUED 先等分配，READY 直接推理，DONE 幂等返回。"""
+        """继续单子：QUEUED 先等分配，READY 直接推理，终态幂等返回。
+
+        出分失败（NaN/Infinity、卷积抛错）不向外抛，统一落 FAILED 终态：
+        保留失败原因、scores 为空、区段归还并安置排队单，其他单据与状态
+        查询不受影响。
+        """
         with self._cond:
             job = self._jobs.get(job_id)
             if job is None:
                 raise KeyError(job_id)
-            if job.state == JobState.DONE:
-                return job
+            if job.state in (JobState.DONE, JobState.FAILED):
+                return job  # 终态幂等：重复继续不重算、不报错
             if job.state == JobState.REJECTED:
-                raise WorkspaceFullError("该单已被退回")
+                raise WorkspaceFullError(
+                    job.failure_reason or "该单已被退回"
+                )
             if job.state == JobState.RUNNING:
                 raise RuntimeError("该单正在推理中")
             # QUEUED：暂停点之前还要等区，区到手为止
@@ -250,17 +298,32 @@ class WorkspaceManager:
             job.state = JobState.RUNNING
             job.updated_at = time.time()
             in_buf, hid_buf, out_buf = self._buffers_for(job)
-            width, compute_width = job.width, job.compute_width
+            width = job.width
 
         # 推理在锁外跑：区段为本单独占，视图与其他单互不相交
-        scores = model.score_in_workspace(
-            in_buf, hid_buf, out_buf, width
-        )
-        assert compute_width is not None and scores.shape == (width,)
+        try:
+            scores = model.score_in_workspace(in_buf, hid_buf, out_buf, width)
+        except model.ScoringError as exc:
+            with self._cond:
+                self._finish_failed_locked(job, str(exc))
+                return job
+        except Exception as exc:  # 兜底：任何意外都不许泄漏区段、卡死队列
+            with self._cond:
+                self._finish_failed_locked(job, f"卷积计算失败: {exc}")
+                return job
+
+        # 双保险：model 层已校验，这里再挡一次，杜绝非有限值流入分数
+        if not np.isfinite(scores).all():
+            with self._cond:
+                self._finish_failed_locked(
+                    job, "出分含非有限值（NaN 或 Infinity，float64 溢出）"
+                )
+                return job
 
         with self._cond:
             job.scores = [float(v) for v in scores]
             job.state = JobState.DONE
+            job.failure_reason = None
             job.updated_at = time.time()
             self._release_locked(job)
             self._dispatch_locked()  # 唤醒/安置排队单
@@ -268,12 +331,13 @@ class WorkspaceManager:
             return job
 
     def clear_history(self) -> None:
-        """清理已结束（DONE/REJECTED）的记录，活跃单不动。"""
+        """清理已结束（DONE/FAILED/REJECTED）的记录，活跃单不动。"""
         with self._cond:
             dead = [
                 jid
                 for jid, job in self._jobs.items()
-                if job.state in (JobState.DONE, JobState.REJECTED)
+                if job.state
+                in (JobState.DONE, JobState.FAILED, JobState.REJECTED)
             ]
             for jid in dead:
                 del self._jobs[jid]

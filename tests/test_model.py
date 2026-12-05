@@ -1,11 +1,14 @@
 """模型一致性：宽区全宽计算的原宽各列分数 == 原宽单算。"""
 
 import numpy as np
+import pytest
 
 from app.model import (
     KERNEL_1,
     KERNEL_2,
+    ScoringError,
     _conv3_padded,
+    produces_finite_scores,
     score_in_workspace,
     score_standalone,
 )
@@ -69,3 +72,46 @@ def test_leftmost_and_rightmost_columns_use_zero_padding():
     h = _conv3_padded(row, KERNEL_1)
     assert h[0] == row[0] * KERNEL_1[1] + row[1] * KERNEL_1[2]
     assert h[-1] == row[-2] * KERNEL_1[0] + row[-1] * KERNEL_1[1]
+
+
+# 确定性溢出样例：相邻同号极大值在核内叠加必然超过 float64 上限
+OVERFLOW_ROW = np.array([1.7e308, -1.7e308] * 4)       # n=8，8/8 列非有限
+OVERFLOW_ROW_PARTIAL = np.array([1.7e308, 1.7e308, -1.7e308])  # n=3，2/3 列非有限
+
+
+def test_extreme_but_finite_row_still_scores_and_matches_standalone():
+    """极端有限值但结果仍有限的行（同号极大、系数抵消）照常出分。"""
+    row = np.full(4, 1.7e308)
+    finite, reason = produces_finite_scores(row)
+    assert finite and reason == ""
+    inp = np.zeros(8); inp[:4] = row
+    scores = score_in_workspace(inp, np.zeros(8), np.zeros(8), 4)
+    assert np.isfinite(scores).all()
+    np.testing.assert_allclose(scores, score_standalone(row), rtol=1e-12, atol=1e-12)
+
+
+def test_produces_finite_scores_detects_overflow():
+    finite, reason = produces_finite_scores(OVERFLOW_ROW)
+    assert finite is False and "非有限值" in reason and "8/8" in reason
+    finite2, reason2 = produces_finite_scores(OVERFLOW_ROW_PARTIAL)
+    assert finite2 is False and "2/3" in reason2
+
+
+def test_score_in_workspace_raises_on_nonfinite_result():
+    inp = np.zeros(12); inp[:8] = OVERFLOW_ROW
+    with pytest.raises(ScoringError, match="非有限值"):
+        score_in_workspace(inp, np.zeros(12), np.zeros(12), 8)
+
+
+def test_score_in_workspace_wraps_convolution_exception(monkeypatch):
+    def boom(*_a, **_k):
+        raise ValueError("kernel fault")
+    monkeypatch.setattr("app.model._conv3_padded", boom)
+    with pytest.raises(ScoringError, match="卷积计算失败"):
+        score_in_workspace(np.zeros(4), np.zeros(4), np.zeros(4), 4)
+
+
+def test_score_standalone_remains_pure_on_nonfinite():
+    # 基准函数保持纯计算：照样返回数组（含 inf），由调用方做有限性判定
+    out = score_standalone(OVERFLOW_ROW)
+    assert out.shape == (8,) and not np.isfinite(out).all()

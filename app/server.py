@@ -4,7 +4,9 @@
 ------------------------------------
 1. POST /api/jobs 提交灰度行 → 只完成分配，不推理，单子停在 READY
    （或 QUEUED 等区 / REJECTED 退回），相当于"拿到工作区后暂停"；
+   提交时按原宽预演，确定无法出有限分数的单直接退回（422），不占工作区；
 2. POST /api/jobs/<id>/resume 继续该单，跑完两层卷积后释放区段；
+   推理溢出/卷积抛错时返回 200 且单据为 failed（无分数、带原因、已释放）；
 3. 页面展示各单状态、原宽、实算宽度、工作区占用（含闲置字节）与分配次数。
 """
 
@@ -42,6 +44,9 @@ def _parse_row(payload) -> np.ndarray:
 
 def create_app(workspace_bytes: int | None = None) -> Flask:
     app = Flask(__name__)
+    # 回归防线：禁止把 NaN/Infinity 序列化成裸 token（前端 JSON.parse 会抛，
+    # 单据列表随即无法刷新）。正常流程已不会再产生非有限分数。
+    app.json.allow_nan = False
     total = workspace_bytes if workspace_bytes is not None else int(
         os.environ.get("WS_TOTAL_BYTES", DEFAULT_WORKSPACE_BYTES)
     )

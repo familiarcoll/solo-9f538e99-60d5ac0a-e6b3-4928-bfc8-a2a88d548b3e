@@ -5,14 +5,20 @@
 场景二：宽区空闲时先暂停短行、再提交长行——短行只切走按需的一段，
         长行若在剩余空闲里放得下应并行 READY；若总量不够则 QUEUED，
         短行继续并释放后自动安置。另外覆盖"单独放不下即退回"。
+场景三：出分失败不泄漏——溢出单提交即退回、卷积抛错单落 FAILED 并归还
+        区段，已点继续的排队单按原规则接手出分，状态查询始终可读。
 """
 
 import threading
 
 import numpy as np
 
+from app import model
 from app.model import score_standalone
 from app.workspace import JobState, WorkspaceFullError, WorkspaceManager
+
+# 确定性溢出灰度行：输入全有限，两层卷积后各列均非有限
+OVERFLOW_ROW = np.array([1.7e308, -1.7e308] * 4)
 
 
 def test_scenario1_wide_region_reuse_scores_remain_consistent():
@@ -91,3 +97,65 @@ def test_scenario2_pause_short_then_submit_long():
         pass
     rejected = [j for j in mgr.snapshot()["jobs"] if j["state"] == "rejected"]
     assert len(rejected) == 1
+
+
+def test_scenario3_scoring_failure_releases_region_and_queue_takes_over():
+    mgr = WorkspaceManager(240)  # 30 元素
+
+    # 1) 溢出单提交即退回：不进队列、不占区，原因保留、无分数
+    try:
+        mgr.submit(OVERFLOW_ROW)
+        raise AssertionError("溢出单应在提交时退回")
+    except WorkspaceFullError as exc:
+        assert "无法出分" in str(exc)
+    rejected = [j for j in mgr.snapshot()["jobs"] if j["state"] == "rejected"]
+    assert len(rejected) == 1 and rejected[0]["scores"] is None
+    assert mgr.snapshot()["used_bytes"] == 0
+
+    # 2) 打满工作区，再排一个长行；令其中一单卷积抛错
+    a = mgr.submit(np.arange(4, dtype=np.float64))
+    b = mgr.submit(np.ones(4, dtype=np.float64))
+    queued = mgr.submit(np.arange(9, dtype=np.float64))
+    assert queued.state == JobState.QUEUED
+
+    result = {}
+    t = threading.Thread(target=lambda: result.update(mgr.resume(queued.id).to_dict()))
+    t.start()
+    t.join(timeout=0.5)
+    assert t.is_alive()  # 排队单已点继续，正在等区
+
+    def boom(*_a, **_k):
+        raise RuntimeError("卷积核执行失败(模拟)")
+    real_scoring = model.score_in_workspace
+    model.score_in_workspace = boom
+    try:
+        failed = mgr.resume(a.id)
+        assert failed.state == JobState.FAILED
+        assert failed.scores is None and failed.failure_reason
+        assert failed.held_bytes == 0 and failed.region_start is None
+    finally:
+        model.score_in_workspace = real_scoring
+
+    # 3) 失败单区段已归还；b 跑完后整段合并，排队单接手并正确出分
+    mgr.resume(b.id)
+    t.join(timeout=2)
+    assert not t.is_alive()
+    assert result["state"] == "done"
+    np.testing.assert_allclose(
+        np.asarray(result["scores"]),
+        score_standalone(np.arange(9, dtype=np.float64)),
+        rtol=1e-12, atol=1e-12,
+    )
+
+    # 4) 状态查询始终可读：失败、退回、完成三类终态同框，且都不占区
+    snap = mgr.snapshot()
+    states = sorted(j["state"] for j in snap["jobs"])
+    assert states == ["done", "done", "failed", "rejected"]
+    assert snap["used_bytes"] == 0
+    assert snap["free_regions_elements"] == [[0, 30]]
+
+    # 5) 清理终态后工作区回到空表，可继续服务新单
+    mgr.clear_history()
+    fresh = mgr.submit(np.arange(2, dtype=np.float64))
+    assert fresh.state == JobState.READY
+    assert mgr.resume(fresh.id).state == JobState.DONE

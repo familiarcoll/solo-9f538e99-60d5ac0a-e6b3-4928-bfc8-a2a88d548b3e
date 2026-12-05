@@ -33,6 +33,13 @@ KERNEL_1 = np.array([0.5, -1.0, 0.25], dtype=np.float64)
 KERNEL_2 = np.array([0.4, 0.75, -0.2], dtype=np.float64)
 
 
+class ScoringError(RuntimeError):
+    """卷积无法给出有限分数（溢出为 inf/-inf、出现 NaN 或卷积自身抛错）。
+
+    调用方据此把单据置为失败终态：不记录任何分数，只保留失败原因。
+    """
+
+
 def _conv3_padded(x: np.ndarray, kernel: np.ndarray) -> np.ndarray:
     """一维卷积，两侧各补 1 个零，输出宽度等于输入宽度。
 
@@ -75,6 +82,45 @@ def score_in_workspace(
     output_buf: np.ndarray,
     width: int,
 ) -> np.ndarray:
-    """在宽度 W（W >= width）的工作区缓冲内按全宽跑完两层。"""
-    layer1(input_buf, hidden_buf, width)
-    return layer2(hidden_buf, output_buf, width)
+    """在宽度 W（W >= width）的工作区缓冲内按全宽跑完两层。
+
+    任一卷积出错，或结果中出现 NaN/Infinity（float64 溢出）时抛出
+    ScoringError——非有限值不是合法缺陷分数，不能当分数记完成。
+    """
+    # 溢出/无效值会被下方有限性校验显式捕获，无需 NumPy 再打 RuntimeWarning
+    with np.errstate(over="ignore", invalid="ignore"):
+        try:
+            layer1(input_buf, hidden_buf, width)
+            scores = layer2(hidden_buf, output_buf, width)
+        except ScoringError:
+            raise
+        except Exception as exc:  # 卷积自身抛错：归一为可记账的出分失败
+            raise ScoringError(f"卷积计算失败: {exc}") from exc
+    if not np.isfinite(scores).all():
+        bad = int((~np.isfinite(scores)).sum())
+        raise ScoringError(
+            f"出分含非有限值（{bad}/{width} 列为 NaN 或 Infinity，float64 溢出）"
+        )
+    return scores
+
+
+def produces_finite_scores(row: np.ndarray) -> tuple[bool, str]:
+    """按原宽 n 单算预演，判断该灰度行能否得到全有限分数。
+
+    用于提交时识别"确定无法出分"的单（输入本身有限但卷积溢出/产生 NaN），
+    与实际推理走同一套卷积与同一道有限性校验，结论一致。
+    返回 (是否全有限, 原因)；全有限时原因为空字符串。
+    """
+    x = np.asarray(row, dtype=np.float64)
+    # 与实际推理一致：受控静默数值告警，由有限性检查给出结论
+    with np.errstate(over="ignore", invalid="ignore"):
+        try:
+            scores = score_standalone(x)
+        except Exception as exc:
+            return False, f"卷积计算失败: {exc}"
+    if not np.isfinite(scores).all():
+        bad = int((~np.isfinite(scores)).sum())
+        return False, (
+            f"出分含非有限值（{bad}/{scores.size} 列为 NaN 或 Infinity，float64 溢出）"
+        )
+    return True, ""

@@ -23,7 +23,9 @@
   th { color:#57606a; font-weight:600; background:var(--bg); }
   .pill { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; color:#fff; }
   .s-ready { background:var(--wait); } .s-queued { background:#8250df; }
-  .s-running { background:var(--run); } .s-done { background:var(--ok); } .s-rejected { background:var(--bad); }
+  .s-running { background:var(--run); } .s-done { background:var(--ok); }
+  .s-rejected { background:var(--bad); } .s-failed { background:#bc4c00; }
+  .reason { color:var(--bad); font-size:12px; margin-top:4px; word-break:break-all; }
   .kv { display:grid; grid-template-columns:auto 1fr; gap:4px 14px; font-size:13px; }
   .kv b { text-align:right; color:#57606a; font-weight:600; }
   .bar { height:10px; background:#eaeef2; border-radius:5px; overflow:hidden; margin:8px 0 4px; }
@@ -99,7 +101,13 @@ async function resume(id) {
   setMsg(`继续 ${id} …`, true);
   const resp = await fetch(`/api/jobs/${id}/resume`, {method: "POST"});
   const data = await resp.json();
-  setMsg(resp.ok ? `${id} 完成，工作区已释放` : "继续失败：" + data.error, resp.ok);
+  if (!resp.ok) {
+    setMsg("继续失败：" + data.error, false);
+  } else if (data.state === "failed") {
+    setMsg(`${id} 出分失败：${data.failure_reason ?? "未知原因"}；区段已释放`, false);
+  } else {
+    setMsg(`${id} 完成，工作区已释放`, true);
+  }
   refresh();
 }
 async function clearHistory() { await fetch("/api/clear", {method:"POST"}); refresh(); }
@@ -108,6 +116,9 @@ function fmtScores(s) {
   if (!s) return "—";
   const t = s.map(v => v.toFixed(4)).join(", ");
   return t.length > 90 ? t.slice(0, 90) + " …" : t;
+}
+function fmtReason(j) {
+  return j.failure_reason ? `<div class="reason">${j.failure_reason}</div>` : "";
 }
 function render(data) {
   const used = data.used_bytes, total = data.total_bytes;
@@ -125,7 +136,7 @@ function render(data) {
       <td>${j.compute_width ?? "—"}</td>
       <td>${j.required_bytes} / ${j.held_bytes} / ${j.idle_bytes}</td>
       <td>${j.allocations}</td>
-      <td class="scores">${fmtScores(j.scores)}</td>
+      <td class="scores">${fmtScores(j.scores)}${fmtReason(j)}</td>
       <td>${(j.state==="ready"||j.state==="queued") ? `<button onclick="resume('${j.id}')">继续</button>` : ""}</td>
     </tr>`).join("") || `<tr><td colspan="8" style="color:#57606a">暂无单据</td></tr>`;
 }
